@@ -5,6 +5,12 @@ AISLADO: su propia rampa de usuarios concurrentes (hilos) hasta 1000, buscando S
 límite (donde err%/p95 cruzan el umbral). Así un endpoint lento NO arrastra a los
 demás. Mide en caliente y escribe reporte + CSV.
 
+El camino del mapa (`/tiles/variable`) se mide POR RESOLUCIÓN (res4/res6 leen la
+MATERIALIZED VIEW agregada → barato; res8 escanea por celda con el envelope PostGIS,
+acotado a bbox chico). Ya NO existe `variables-bulk`. OJO: los "usuarios" de la rampa
+son HILOS martillando en bucle (sin pausa real) → son MUCHOS más que usuarios reales,
+que hacen pocas peticiones y luego quedan quietos (think-time de segundos).
+
 Salidas:
   - loadtest-report.txt   → por endpoint: tabla de la rampa (users→req/err/p50/p95/rps)
                             + su LÍMITE; timeline RAM; resumen de límites.
@@ -50,6 +56,8 @@ except (ValueError, RuntimeError):
 
 _W, _S, _E, _N = -79.0, -4.2, -67.0, 12.5
 _TIMEOUT = 10.0
+# Prefijos de búsqueda para el probe del geocoder (resultados reales de Colombia).
+_GEO_QS = ["medel", "bogot", "cali", "barran", "cartag", "rioha", "uribia", "santa", "san", "villa"]
 
 _lock = threading.Lock()
 _events: list[tuple[float, str, float, bool, object]] = []  # (t, endpoint, ms, ok, status)
@@ -105,10 +113,32 @@ def _p_variables(sess, base, codes, hexes):
     _req(sess, "GET", f"{base}/api/tiles/variables", "GET /tiles/variables")
 
 
-def _p_bulk(sess, base, codes, hexes):
-    _req(sess, "POST", f"{base}/api/tiles/variables-bulk", "POST /tiles/variables-bulk",
-         json={"codes": random.sample(codes, random.randint(1, min(3, len(codes)))),
-               "bbox": _rand_bbox(), "res": random.choice([5, 6, 7, 8])})
+# Capa de UNA variable por `/tiles/variable` (el camino REAL del front; ya NO existe
+# `variables-bulk`). Se mide POR RESOLUCIÓN porque el coste cambia radicalmente:
+#   - res 4–7 → lee la MATERIALIZED VIEW `mv_hexagon_res{N}` (miles de filas) → barato.
+#   - res 8   → scan por celda con el envelope PostGIS (geom && ST_MakeEnvelope, GiST),
+#               acotado a un bbox CHICO (en la app res8 solo se pide con zoom cercano;
+#               el backend rechaza bbox grande en res8, ver MAX_BBOX_AREA_DEG).
+def _p_variable_res4(sess, base, codes, hexes):
+    _req(sess, "POST", f"{base}/api/tiles/variable", "POST /tiles/variable res4 (MV)",
+         json={"code": random.choice(codes), "bbox": _rand_bbox(1.0, 4.0), "res": 4})
+
+
+def _p_variable_res6(sess, base, codes, hexes):
+    _req(sess, "POST", f"{base}/api/tiles/variable", "POST /tiles/variable res6 (MV)",
+         json={"code": random.choice(codes), "bbox": _rand_bbox(0.6, 2.0), "res": 6})
+
+
+def _p_variable_res8(sess, base, codes, hexes):
+    # bbox chico (área < MAX_BBOX_AREA_DEG) → como el front cuando está acercado.
+    _req(sess, "POST", f"{base}/api/tiles/variable", "POST /tiles/variable res8",
+         json={"code": random.choice(codes), "bbox": _rand_bbox(0.2, 0.8), "res": 8})
+
+
+def _p_geocode(sess, base, codes, hexes):
+    # Buscador propio (en memoria, sin BD): barato; se mide para ver su techo igual.
+    _req(sess, "GET", f"{base}/api/tiles/geocode?q={random.choice(_GEO_QS)}&limit=7",
+         "GET /tiles/geocode")
 
 
 def _p_area(sess, base, codes, hexes):
@@ -128,7 +158,11 @@ def _p_excluded(sess, base, codes, hexes):
 _PROBES = [
     ("GET /tiles/warmup", _p_warmup, False, False),
     ("GET /tiles/variables", _p_variables, False, False),
-    ("POST /tiles/variables-bulk", _p_bulk, True, False),
+    # Camino REAL del mapa, medido POR RESOLUCIÓN (MV res4/6 baratas vs res8 por celda):
+    ("POST /tiles/variable res4 (MV)", _p_variable_res4, True, False),
+    ("POST /tiles/variable res6 (MV)", _p_variable_res6, True, False),
+    ("POST /tiles/variable res8", _p_variable_res8, True, False),
+    ("GET /tiles/geocode", _p_geocode, False, False),
     ("POST /tiles/area", _p_area, False, True),
     ("GET /tiles/detail", _p_detail, False, True),
     ("GET /tiles/excluded", _p_excluded, False, False),  # lento a propósito: ver su techo
@@ -213,17 +247,18 @@ def _bootstrap(base: str) -> tuple[list[str], list[str]]:
             print("  !! 401/403 → token/cookie inválido.", flush=True)
     except Exception as e:  # noqa: BLE001
         print(f"  !! /tiles/variables FALLÓ: {type(e).__name__}", flush=True)
-    if codes:  # hexes res8 reales (para area/detail) probando bbox chicos
+    if codes:  # hexes res8 reales (para area/detail) vía /tiles/variable (bbox chico)
         for _ in range(6):
             b = _rand_bbox()
             small = {"west": b["west"], "south": b["south"],
                      "east": b["west"] + 0.4, "north": b["south"] + 0.4}
             try:
-                r = requests.post(f"{base}/api/tiles/variables-bulk", headers=_HEADERS, timeout=30,
-                                  json={"codes": codes[:2], "bbox": small, "res": 8})
+                r = requests.post(f"{base}/api/tiles/variable", headers=_HEADERS, timeout=30,
+                                  json={"code": codes[0], "bbox": small, "res": 8})
                 if r.ok:
-                    seen = {row["h3_index"] for rows in (r.json() or {}).values()
-                            for row in rows or [] if row.get("h3_index")}
+                    # `/tiles/variable` devuelve una lista plana [{h3_index, value}].
+                    seen = {row["h3_index"] for row in (r.json() or [])
+                            if isinstance(row, dict) and row.get("h3_index")}
                     if seen:
                         hexes = random.sample(list(seen), min(len(seen), 3000))
                         print(f"  bootstrap hexes muestra (res8) → {len(hexes)}", flush=True)
@@ -243,11 +278,18 @@ def _ep_sql(name: str, codes: list[str], hexes: list[str]) -> tuple[str, dict] |
     """(sql, params) representativo del endpoint, o None si no aplica."""
     if "warmup" in name:  # el count(*) es el caro (scan completo)
         return "SELECT count(*) FROM hexagon", {}
-    if "variables-bulk" in name or ("variable" in name and "variables" not in name):
-        b = _rand_bbox()  # scan por bbox (btrees lat/lng sueltos) + JSONB por fila
-        return (f"SELECT {_HEX_COLS} FROM hexagon "
-                "WHERE lat >= %(s)s AND lat <= %(n)s "
-                "AND lng >= %(w)s AND lng <= %(e)s",
+    # Camino del mapa por RESOLUCIÓN (espeja hexagon_query_repository):
+    if "/tiles/variable res" in name:
+        b = _rand_bbox()
+        if "res8" in name:  # res8 → envelope espacial PostGIS (índice GiST sobre geom)
+            return (f"SELECT {_HEX_COLS} FROM hexagon "
+                    "WHERE geom && ST_MakeEnvelope(%(w)s, %(s)s, %(e)s, %(n)s, 4326)",
+                    {"s": b["south"], "n": b["north"], "w": b["west"], "e": b["east"]})
+        # res4/5/6/7 → MATERIALIZED VIEW ya agregada (miles de filas, barato)
+        mvres = 4 if "res4" in name else 6 if "res6" in name else 5
+        return (f"SELECT h3_index, score_general, is_excluded, lat, lng, variables "
+                f"FROM mv_hexagon_res{mvres} "
+                "WHERE lat BETWEEN %(s)s AND %(n)s AND lng BETWEEN %(w)s AND %(e)s",
                 {"s": b["south"], "n": b["north"], "w": b["west"], "e": b["east"]})
     if name.endswith("/variables"):  # tabla meta diminuta (debería ser barato)
         return "SELECT variable, vmin, vmax FROM hexagon_meta", {}
