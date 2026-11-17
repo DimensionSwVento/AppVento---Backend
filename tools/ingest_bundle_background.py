@@ -43,6 +43,11 @@ def main() -> int:
 
         done_rows = 0
         for i, ch in enumerate(chunks):
+            # Cancelación COOPERATIVA: si lo cancelaron (endpoint), paramos aquí sin
+            # finalize. Los lotes ya aplicados quedan (idempotentes).
+            if bundle_service.job_is_canceled(db, args.job_id):
+                print(f"⊘ Ingesta cancelada en el lote {i + 1}/{total}.", flush=True)
+                return 0
             res = bundle_service.apply_chunk(
                 db, args.root, ch["file"], ch["row_group"],
                 emplazamiento=args.emplazamiento,

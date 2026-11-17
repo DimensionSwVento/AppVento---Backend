@@ -747,9 +747,11 @@ def job_update_progress(
 
 
 def job_finish(db: Session, job_id: str, status: str, error: str = "") -> None:
-    """Cierra el job (status='done'|'error') → libera el guard de concurrencia."""
+    """Cierra el job (status='done'|'error') → libera el guard de concurrencia.
+    NO pisa un job ya 'canceled' (el cancelar es terminal; evita que el except del
+    subproceso lo vuelva 'error' tras la señal)."""
     job = db.get(IngestJob, job_id)
-    if job is None:
+    if job is None or job.status == "canceled":
         return
     job.status = status
     job.error = (error or "")[:500]
@@ -757,6 +759,40 @@ def job_finish(db: Session, job_id: str, status: str, error: str = "") -> None:
     job.finished_at = now
     job.updated_at = now
     db.commit()
+
+
+def job_is_canceled(db: Session, job_id: str) -> bool:
+    """Lectura FRESCA del estado (el subproceso la consulta entre chunks para
+    detenerse de forma cooperativa si lo cancelaron)."""
+    db.expire_all()
+    return db.scalar(select(IngestJob.status).where(IngestJob.id == job_id)) == "canceled"
+
+
+def cancel_job(db: Session, canceled_by: str = "") -> dict:
+    """Cancela la ingesta EN CURSO: marca el job 'canceled' (terminal) y manda SIGTERM
+    al grupo de procesos del subproceso para detenerlo pronto. Los lotes ya aplicados
+    quedan (commit por chunk, idempotente); NO corre `finalize` (ni versión ni refresh
+    de MV). Devuelve `{canceled: bool}`."""
+    import os  # noqa: PLC0415
+    import signal  # noqa: PLC0415
+
+    job = active_job(db)
+    if job is None:
+        return {"canceled": False, "reason": "no hay ingesta en curso"}
+    now = datetime.now(timezone.utc)
+    job.status = "canceled"
+    job.error = f"cancelada por {canceled_by}" if canceled_by else "cancelada"
+    job.finished_at = now
+    job.updated_at = now
+    db.commit()
+    # Señal al grupo de procesos (start_new_session → pgid == pid). Puede haber
+    # terminado ya: se ignora el error.
+    if job.pid:
+        try:
+            os.killpg(job.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    return {"canceled": True, "id": job.id}
 
 
 def apply(db: Session, root: str, emplazamiento: str = "onshore",

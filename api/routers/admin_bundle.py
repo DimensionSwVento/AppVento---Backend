@@ -217,3 +217,13 @@ def bundle_job(
     """Estado del job de ingesta en 2º plano (progreso + resumen de variables) para
     la barra 'actualización en curso' de TODOS los admins. `{job: null}` si no hay."""
     return {"job": bundle_service.job_status(db)}
+
+
+@router.post("/cancel")
+def bundle_cancel(
+    admin: CurrentUser = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Cancela la ingesta en 2º plano EN CURSO: marca el job 'canceled' y detiene el
+    subproceso. Los lotes ya aplicados quedan; no corre finalize (ni versión ni MV)."""
+    return bundle_service.cancel_job(db, canceled_by=admin.email or admin.sub)
