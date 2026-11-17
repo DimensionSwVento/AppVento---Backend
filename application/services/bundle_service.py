@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
-from infrastructure.db.models import ParquetColumn, DataSource, Hexagon, HexagonMeta
+from infrastructure.db.models import ParquetColumn, DataSource, Hexagon, HexagonMeta, CatalogVariable
 from infrastructure.data.variable_catalog import base_code
 
 # kind (clase) → DÓNDE aterriza en hexagon (para el preview del plan).
@@ -207,6 +207,70 @@ _KIND_TO_TARGET = {
     "global": "score_general", "excluyente": "tipo_celda",
 }
 
+# Clase de columna → etiqueta legible para el feedback por chunk de la ingesta.
+_KIND_LABEL = {
+    "variable_modelo": "Modelo (puntúa)",
+    "variable_informativa": "Informativa",
+    "alerta": "Alerta",
+    "bandera": "Bandera",
+    "criterio": "Criterio",
+    "subcriterio": "Subcriterio",
+    "global": "Score general",
+    "excluyente": "Excluyente",
+}
+
+
+def _mid_to_base(master_id: str) -> str:
+    """`master_id` del catálogo (AMB-012-A, SOC-001-SE) → base `DIM_NNN` (mismo
+    criterio que `base_code` de la columna del parquet) para casar columna↔catálogo."""
+    parts = master_id.replace("-", "_").split("_")
+    return f"{parts[0]}_{parts[1]}".upper() if len(parts) >= 2 else master_id.upper()
+
+
+def _describe_columns(db: Session, names: list[str]) -> list[dict]:
+    """Describe cada columna (≠ h3_index) para el feedback de ingesta: su CLASE
+    (modelo/informativa/alerta/excluyente/…), el DESTINO en `hexagon`, y —si es
+    variable de modelo/informativa— su label y si tiene METADATA (fuente/unidad/
+    descripción) o le falta. Así cada chunk informa QUÉ sube, de qué clase, y si hay
+    hueco de datos a completar en Admin→Metadatos."""
+    kind_of = _kind_of_fn(db)
+    cat_by_bc: dict[str, CatalogVariable] = {}
+    for v in db.scalars(select(CatalogVariable)):
+        if v.master_id and v.master_id.upper() not in ("NA", ""):
+            cat_by_bc.setdefault(_mid_to_base(v.master_id), v)
+        cat_by_bc.setdefault(v.id.upper(), v)  # fallback por id/slug
+    out: list[dict] = []
+    for name in names:
+        if name == "h3_index":
+            continue
+        k = kind_of(name)
+        entry: dict = {
+            "name": name,
+            "clase": k or "pendiente",
+            "clase_label": _KIND_LABEL.get(k or "", "Sin clasificar"),
+            "destino": _KIND_TO_TARGET.get(k or ""),
+        }
+        # El chequeo de metadata solo aplica a variables de modelo/informativa.
+        if k in ("variable_modelo", "variable_informativa"):
+            v = cat_by_bc.get(base_code(name).upper())
+            if v is None:
+                entry["label"] = None
+                entry["metadata"] = "falta"
+                entry["faltan"] = ["sin registro en catálogo"]
+            else:
+                entry["label"] = v.label
+                faltan: list[str] = []
+                if not (v.fuente or "").strip() or v.fuente.strip() == "Por definir":
+                    faltan.append("fuente")
+                if not (v.unidad or "").strip():
+                    faltan.append("unidad")
+                if not (v.descripcion or "").strip():
+                    faltan.append("descripción")
+                entry["metadata"] = "ok" if not faltan else "falta"
+                entry["faltan"] = faltan
+        out.append(entry)
+    return out
+
 
 def chunk_plan(db: Session, root: str, files: list[str] | None = None) -> dict:
     """Enumera los PAQUETES (un row-group de cada parquet) para ingerir por lotes
@@ -221,17 +285,28 @@ def chunk_plan(db: Session, root: str, files: list[str] | None = None) -> dict:
     if not paths:
         return {"error": "no se encontró ningún parquet en el bundle subido"}
     chunks: list[dict] = []
+    files_desc: list[dict] = []           # preview por archivo: qué variables/clases trae
     total_rows = 0
     idx = 0
     for p in paths:
         rel = os.path.relpath(p, root)
         pf = pq.ParquetFile(p)
+        # Clase/metadata por archivo (una vez; las columnas son iguales en todos sus
+        # row-groups) → la UI muestra antes de ingerir qué sube y qué falta.
+        desc = _describe_columns(db, list(pf.schema_arrow.names))
+        files_desc.append({"file": rel, "variables": desc})
         for rg in range(pf.num_row_groups):
             n = pf.metadata.row_group(rg).num_rows
             chunks.append({"index": idx, "file": rel, "row_group": rg, "rows": n})
             total_rows += n
             idx += 1
-    return {"root": root, "chunks": chunks, "total_chunks": len(chunks), "total_rows": total_rows}
+    # Resumen de HUECOS de metadata en todo el bundle (variables modelo/informativa
+    # a las que les falta fuente/unidad/descripción).
+    meta_faltante = sorted({
+        d["name"] for f in files_desc for d in f["variables"] if d.get("metadata") == "falta"
+    })
+    return {"root": root, "chunks": chunks, "total_chunks": len(chunks),
+            "total_rows": total_rows, "files": files_desc, "meta_faltante": meta_faltante}
 
 
 def _trim_memory() -> None:
@@ -368,7 +443,10 @@ def apply_chunk(db: Session, root: str, file: str, row_group: int,
     # Devuelve la memoria del lote al SO → el RSS del worker NO crece chunk a
     # chunk (evita el OOM que tumbaba el back para todos).
     _trim_memory()
-    return {"processed": n, "file": file, "row_group": row_group, "provided": sorted(provided)}
+    # `variables`: QUÉ variables (no solo las columnas destino) trae este lote, con su
+    # clase y si les falta metadata → feedback real por chunk en la UI.
+    return {"processed": n, "file": file, "row_group": row_group,
+            "provided": sorted(provided), "variables": _describe_columns(db, columns)}
 
 
 def finalize(db: Session, root: str, files: list[str] | None = None,
