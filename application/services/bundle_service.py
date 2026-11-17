@@ -17,7 +17,9 @@ from datetime import datetime, timezone
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
-from infrastructure.db.models import ParquetColumn, DataSource, Hexagon, HexagonMeta, CatalogVariable
+from infrastructure.db.models import (
+    ParquetColumn, DataSource, Hexagon, HexagonMeta, CatalogVariable, IngestJob,
+)
 from infrastructure.data.variable_catalog import base_code
 
 # kind (clase) → DÓNDE aterriza en hexagon (para el preview del plan).
@@ -640,6 +642,121 @@ def apply_detached(db: Session, root: str, emplazamiento: str = "onshore") -> di
     log.close()  # el subproceso ya heredó su propia copia del fd
     return {"pid": proc.pid, "status": "updating", "log": log_path,
             "mem_cap_mb": cap_mb or None}
+
+
+# ── Ingesta en 2º PLANO con estado en BD (resiliente a cerrar la web) ──────────
+
+def _job_to_dict(job: IngestJob) -> dict:
+    """Serializa el job para la API (progreso + resumen de variables/metadata)."""
+    return {
+        "id": job.id,
+        "status": job.status,
+        "started_by": job.started_by,
+        "emplazamiento": job.emplazamiento,
+        "total_chunks": job.total_chunks,
+        "done_chunks": job.done_chunks,
+        "total_rows": job.total_rows,
+        "done_rows": job.done_rows,
+        "current_file": job.current_file,
+        "error": job.error,
+        "summary": job.summary or {},
+        "started_at": job.started_at.isoformat() if job.started_at else None,
+        "updated_at": job.updated_at.isoformat() if job.updated_at else None,
+        "finished_at": job.finished_at.isoformat() if job.finished_at else None,
+    }
+
+
+def active_job(db: Session) -> IngestJob | None:
+    """El job de ingesta EN CURSO (status='running'), o None. A lo sumo uno."""
+    return db.scalars(
+        select(IngestJob).where(IngestJob.status == "running")
+        .order_by(IngestJob.started_at.desc())
+    ).first()
+
+
+def job_status(db: Session) -> dict | None:
+    """Estado del job ACTIVO; si no hay, el ÚLTIMO terminado (para mostrar el
+    resultado final tras recargar). None si nunca hubo ingesta en 2º plano."""
+    job = active_job(db) or db.scalars(
+        select(IngestJob).order_by(IngestJob.started_at.desc())
+    ).first()
+    return _job_to_dict(job) if job else None
+
+
+def start_background(
+    db: Session, root: str, emplazamiento: str = "onshore", started_by: str = "",
+) -> dict:
+    """Lanza la ingesta por chunks en un SUBPROCESO con estado en BD. La subida
+    sigue aunque el admin cierre la web; todos los admins ven el progreso vía
+    `job_status`. GUARD de concurrencia: si ya hay una en curso, devuelve error
+    (el endpoint responde 409 → popup en la UI)."""
+    import os  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+
+    if not os.path.isdir(root):
+        return {"error": f"no es una carpeta: {root}"}
+    busy = active_job(db)
+    if busy is not None:
+        return {"error": f"Ya hay una actualización en curso (por {busy.started_by or 'otro admin'}). "
+                         f"Espera a que termine antes de subir otra máster.", "busy": True}
+    if _pendientes(db):
+        return {"error": "hay columnas pendientes de conciliación — resuélvelas antes de aplicar"}
+
+    # Plan (total de chunks/filas + resumen de variables/metadata) para la barra y el detalle.
+    plan = chunk_plan(db, root)
+    if "error" in plan:
+        return plan
+
+    job = IngestJob(
+        kind="bundle", status="running", root=root, emplazamiento=emplazamiento,
+        started_by=started_by, total_chunks=plan.get("total_chunks", 0),
+        total_rows=plan.get("total_rows", 0),
+        summary={"files": plan.get("files", []), "meta_faltante": plan.get("meta_faltante", [])},
+    )
+    db.add(job)
+    db.commit()
+
+    proj = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    log_path = os.path.join(root, "ingest-bg.log")
+    log = open(log_path, "ab")  # noqa: SIM115 — el subproceso hereda el fd
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "tools.ingest_bundle_background",
+         "--job-id", job.id, root, "--emplazamiento", emplazamiento],
+        cwd=proj, stdout=log, stderr=log,
+        start_new_session=True, close_fds=True,  # grupo propio → no muere con el worker
+    )
+    log.close()
+    job.pid = proc.pid
+    db.commit()
+    return _job_to_dict(job)
+
+
+def job_update_progress(
+    db: Session, job_id: str, done_chunks: int, done_rows: int, current_file: str,
+) -> None:
+    """El subproceso reporta avance por chunk (lo lee la barra de los admins)."""
+    job = db.get(IngestJob, job_id)
+    if job is None:
+        return
+    job.done_chunks = done_chunks
+    job.done_rows = done_rows
+    job.current_file = current_file
+    job.updated_at = datetime.now(timezone.utc)
+    db.commit()
+
+
+def job_finish(db: Session, job_id: str, status: str, error: str = "") -> None:
+    """Cierra el job (status='done'|'error') → libera el guard de concurrencia."""
+    job = db.get(IngestJob, job_id)
+    if job is None:
+        return
+    job.status = status
+    job.error = (error or "")[:500]
+    now = datetime.now(timezone.utc)
+    job.finished_at = now
+    job.updated_at = now
+    db.commit()
 
 
 def apply(db: Session, root: str, emplazamiento: str = "onshore",

@@ -444,3 +444,36 @@ class AppConfig(Base):
 
     key: Mapped[str] = mapped_column(String, primary_key=True)
     value: Mapped[dict] = mapped_column(JSONB, default=dict)
+
+
+class IngestJob(Base):
+    """
+    Estado de una ingesta de máster en 2º PLANO (subproceso server-side). Permite
+    que la subida SIGA aunque el admin cierre la web del PC que la lanzó, y que
+    TODOS los admins vean el progreso (barra "actualización en curso") y reciban un
+    popup si intentan subir otra máster mientras hay una en curso. A lo sumo UNA
+    fila en `status='running'`; el subproceso actualiza el progreso por chunk.
+    """
+    __tablename__ = "ingest_job"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    kind: Mapped[str] = mapped_column(String, default="bundle")       # bundle|…
+    status: Mapped[str] = mapped_column(String, default="running")    # running|done|error
+    root: Mapped[str] = mapped_column(String, default="")             # carpeta del bundle
+    emplazamiento: Mapped[str] = mapped_column(String, default="onshore")
+    started_by: Mapped[str] = mapped_column(String, default="")       # usuario que lanzó
+    total_chunks: Mapped[int] = mapped_column(Integer, default=0)
+    done_chunks: Mapped[int] = mapped_column(Integer, default=0)
+    total_rows: Mapped[int] = mapped_column(Integer, default=0)
+    done_rows: Mapped[int] = mapped_column(Integer, default=0)
+    current_file: Mapped[str] = mapped_column(String, default="")
+    error: Mapped[str] = mapped_column(String, default="")
+    pid: Mapped[int] = mapped_column(Integer, default=0)
+    # Resumen (JSON): variables por archivo + huecos de metadata (de `chunk_plan`),
+    # para que la UI muestre QUÉ sube y qué falta sin orquestar los chunks.
+    summary: Mapped[dict] = mapped_column(JSONB, default=dict)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
