@@ -445,6 +445,11 @@ def apply(db: Session, path: str, perfil: str = "infovariables",
             var.en_mapa = _to_bool_si_no(val(row, "en_mapa"))
         if "tipo" in dest_header:
             tipo, no_calc = _menu_tipo(val(row, "tipo"))
+            # Las variables ECONÓMICAS (proyecciones macro, master_id ECO-* / dimensión
+            # macroeconómica) son SIEMPRE informativas (no puntúan), sin importar el
+            # texto → evita que la heurística "mcdm/modelo" las marque como del modelo.
+            if (var.master_id or "").upper().startswith("ECO") or var.dimension == "macroeconomica":
+                tipo, no_calc = "informativa", True
             var.tipo = tipo
             var.clase = "modelo" if tipo == "modelo" else "informativa"
             var.no_calculo = no_calc
