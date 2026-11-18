@@ -47,6 +47,15 @@ def update_variable(db: Session, var_id: str, patch: dict) -> CatalogVariable | 
     return var
 
 
+def delete_variable(db: Session, var_id: str) -> bool:
+    var = db.get(CatalogVariable, var_id)
+    if var is None:
+        return False
+    db.delete(var)
+    db.commit()
+    return True
+
+
 # ── Normas ───────────────────────────────────────────────────────────────────
 
 def list_normas(db: Session) -> list[Norma]:

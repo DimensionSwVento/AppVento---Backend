@@ -67,6 +67,19 @@ def update_variable(
     return updated
 
 
+@router.delete("/variables/{var_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_variable(
+    var_id: str,
+    _admin: CurrentUser = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> None:
+    """Elimina una variable INFORMATIVA. Las del MODELO no se eliminan (409): el
+    índice de idoneidad depende de ellas."""
+    res = catalog_service.delete_variable(db, var_id)
+    if not res.get("ok"):
+        raise HTTPException(res.get("code", 400), detail=res.get("error", "No se pudo eliminar"))
+
+
 @router.patch("/datasets/{var_id}")
 def update_dataset(
     var_id: str,

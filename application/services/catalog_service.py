@@ -166,6 +166,19 @@ def update_variable(db: Session, var_id: str, body: dict) -> dict | None:
     return _var_to_dict(v) if v else None
 
 
+def delete_variable(db: Session, var_id: str) -> dict:
+    """Elimina una variable INFORMATIVA. Las del MODELO no se eliminan: el cálculo
+    del índice de idoneidad depende de ellas. Devuelve `{ok, code?, error?}`."""
+    v = repo.get_variable(db, var_id)
+    if v is None:
+        return {"ok": False, "code": 404, "error": "Variable no encontrada"}
+    if v.tipo == "modelo":
+        return {"ok": False, "code": 409,
+                "error": "Las variables del modelo no se pueden eliminar (el índice de idoneidad depende de ellas)."}
+    repo.delete_variable(db, var_id)
+    return {"ok": True}
+
+
 def master_codes(db: Session) -> list[str]:
     """Códigos REALES presentes en `hexagon.variables` (para el combobox del admin:
     vincular cada variable a su columna real de la máster). Muestra sobre 2000 hex
