@@ -175,8 +175,14 @@ def delete_variable(db: Session, var_id: str) -> dict:
     if v.tipo == "modelo":
         return {"ok": False, "code": 409,
                 "error": "Las variables del modelo no se pueden eliminar (el índice de idoneidad depende de ellas)."}
+    master_id = v.master_id
     repo.delete_variable(db, var_id)
-    return {"ok": True}
+    # Metadata RELACIONADA: si estaba vinculada a una columna de la máster, limpia su
+    # registro de clase (parquet_column) y su rango (hexagon_meta) por base_code.
+    meta_removed = 0
+    if master_id and master_id.upper() not in ("NA", ""):
+        meta_removed = repo.delete_variable_metadata(db, _mid_base(master_id))
+    return {"ok": True, "meta_removed": meta_removed}
 
 
 def master_codes(db: Session) -> list[str]:

@@ -4,10 +4,13 @@ variables, normas y escenarios. Estilo igual que `repository.py` (bajo nivel).
 """
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import select, delete
 from sqlalchemy.orm import Session
 
-from infrastructure.db.models import CatalogVariable, Escenario, Norma, Turbine
+from infrastructure.db.models import (
+    CatalogVariable, Escenario, Norma, Turbine, ParquetColumn, HexagonMeta,
+)
+from infrastructure.data.variable_catalog import base_code
 
 
 # ── Variables ────────────────────────────────────────────────────────────────
@@ -54,6 +57,26 @@ def delete_variable(db: Session, var_id: str) -> bool:
     db.delete(var)
     db.commit()
     return True
+
+
+def delete_variable_metadata(db: Session, base: str) -> int:
+    """Borra la METADATA RELACIONADA de una variable eliminada, por su `base_code`
+    (DIM_NNN): el registro de clase (`parquet_column`) y el rango (`hexagon_meta`).
+    No toca `hexagon.variables` (el dato por hex se regenera al re-ingerir)."""
+    bc = (base or "").strip().upper()
+    if not bc or bc == "NA":
+        return 0
+    n = 0
+    # parquet_column: por base_code (columna indexada).
+    res = db.execute(delete(ParquetColumn).where(ParquetColumn.base_code.in_([bc, bc.lower()])))
+    n += res.rowcount or 0
+    # hexagon_meta: su clave es el NOMBRE crudo (sin base_code) → filtrar en Python.
+    for m in list(db.scalars(select(HexagonMeta))):
+        if base_code(m.variable).upper() == bc:
+            db.delete(m)
+            n += 1
+    db.commit()
+    return n
 
 
 # ── Normas ───────────────────────────────────────────────────────────────────
