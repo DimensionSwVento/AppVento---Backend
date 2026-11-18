@@ -33,6 +33,19 @@ def ensure_user(db: Session, sub: str, email: str | None, roles: list[str]) -> A
     return user
 
 
+def delete_user(db: Session, sub: str) -> bool:
+    """Borra el ESPEJO LOCAL del usuario (`app_user`) y, EN CASCADA, sus informes
+    guardados (FK `informe.user_id` con ondelete=CASCADE). Se llama tras eliminar
+    al usuario DEFINITIVAMENTE en Keycloak (fuente de verdad) para no dejar
+    huérfanos. Idempotente."""
+    user = db.get(AppUser, sub)
+    if user is None:
+        return False
+    db.delete(user)
+    db.commit()
+    return True
+
+
 # ── Informes ─────────────────────────────────────────────────────────────────
 
 def list_informes(db: Session, user_id: str) -> list[Informe]:
