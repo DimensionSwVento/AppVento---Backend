@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy import (
-    BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, TypeDecorator,
+    BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, LargeBinary, String,
+    TypeDecorator,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -444,6 +445,23 @@ class AppConfig(Base):
 
     key: Mapped[str] = mapped_column(String, primary_key=True)
     value: Mapped[dict] = mapped_column(JSONB, default=dict)
+
+
+class VariableIcon(Base):
+    """
+    Ícono en IMAGEN subido por el admin para una variable (opción B: el archivo vive
+    en la BD, no en disco ni en un host externo). Se sirve por `GET /catalog/icons/
+    {variable_id}`; `catalog_variable` apunta a él con `iconKey = "img:/api/catalog/
+    icons/{id}"`. Se borra en cascada al eliminar la variable.
+    """
+    __tablename__ = "variable_icon"
+
+    variable_id: Mapped[str] = mapped_column(
+        ForeignKey("catalog_variable.id", ondelete="CASCADE"), primary_key=True
+    )
+    content_type: Mapped[str] = mapped_column(String, default="image/png")
+    data: Mapped[bytes] = mapped_column(LargeBinary)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 
 class IngestJob(Base):

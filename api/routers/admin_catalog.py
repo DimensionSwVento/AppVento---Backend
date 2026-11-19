@@ -67,6 +67,34 @@ def update_variable(
     return updated
 
 
+_ICON_MAX_BYTES = 200 * 1024  # 200 KB — íconos chicos (PNG/SVG/WEBP)
+_ICON_TYPES = {"image/png", "image/jpeg", "image/svg+xml", "image/webp", "image/gif"}
+
+
+@router.post("/variables/{var_id}/icon")
+async def upload_variable_icon(
+    var_id: str,
+    file: UploadFile = File(...),
+    _admin: CurrentUser = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Sube una IMAGEN como ícono de la variable (opción B: se guarda en la BD y se
+    sirve por GET /catalog/icons/{id}). Valida tipo y tamaño (≤200 KB)."""
+    ctype = (file.content_type or "").split(";")[0].strip().lower()
+    if ctype not in _ICON_TYPES:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            detail="Formato no soportado. Usa PNG, JPG, SVG, WEBP o GIF.")
+    data = await file.read()
+    if not data:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Archivo vacío.")
+    if len(data) > _ICON_MAX_BYTES:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Imagen muy grande (máx. 200 KB).")
+    icon_key = catalog_service.set_variable_icon(db, var_id, ctype, data)
+    if icon_key is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Variable no encontrada")
+    return {"iconKey": icon_key}
+
+
 @router.delete("/variables/{var_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_variable(
     var_id: str,

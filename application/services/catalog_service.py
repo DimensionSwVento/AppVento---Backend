@@ -166,6 +166,17 @@ def update_variable(db: Session, var_id: str, body: dict) -> dict | None:
     return _var_to_dict(v) if v else None
 
 
+def set_variable_icon(db: Session, var_id: str, content_type: str, data: bytes) -> str | None:
+    """Guarda la imagen de ícono (opción B: archivo en BD) y apunta la variable a ella
+    con `iconKey = img:/api/catalog/icons/{id}`. Devuelve el iconKey o None si no existe."""
+    if repo.get_variable(db, var_id) is None:
+        return None
+    repo.set_variable_icon(db, var_id, content_type, data)
+    icon_key = f"img:/api/catalog/icons/{var_id}"
+    repo.update_variable(db, var_id, {"icon_key": icon_key})
+    return icon_key
+
+
 def delete_variable(db: Session, var_id: str) -> dict:
     """Elimina una variable INFORMATIVA. Las del MODELO no se eliminan: el cálculo
     del índice de idoneidad depende de ellas. Devuelve `{ok, code?, error?}`."""

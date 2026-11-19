@@ -4,13 +4,32 @@ variables, normas y escenarios. Estilo igual que `repository.py` (bajo nivel).
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from sqlalchemy import select, delete
 from sqlalchemy.orm import Session
 
 from infrastructure.db.models import (
-    CatalogVariable, Escenario, Norma, Turbine, ParquetColumn, HexagonMeta,
+    CatalogVariable, Escenario, Norma, Turbine, ParquetColumn, HexagonMeta, VariableIcon,
 )
 from infrastructure.data.variable_catalog import base_code
+
+
+# ── Íconos en imagen (subidos por admin) ─────────────────────────────────────
+
+def set_variable_icon(db: Session, variable_id: str, content_type: str, data: bytes) -> None:
+    icon = db.get(VariableIcon, variable_id)
+    if icon is None:
+        db.add(VariableIcon(variable_id=variable_id, content_type=content_type, data=data))
+    else:
+        icon.content_type = content_type
+        icon.data = data
+        icon.updated_at = datetime.now(timezone.utc)
+    db.commit()
+
+
+def get_variable_icon(db: Session, variable_id: str) -> VariableIcon | None:
+    return db.get(VariableIcon, variable_id)
 
 
 # ── Variables ────────────────────────────────────────────────────────────────
