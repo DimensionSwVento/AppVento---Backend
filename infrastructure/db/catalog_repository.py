@@ -171,7 +171,7 @@ def delete_escenario(db: Session, esc_id: str) -> bool:
 # ── Turbinas (aerogeneradores S/M/L) ─────────────────────────────────────────
 
 def list_turbines(db: Session) -> list[Turbine]:
-    return list(db.scalars(select(Turbine).order_by(Turbine.potencia_min_mw)))
+    return list(db.scalars(select(Turbine).order_by(Turbine.potencia_kw)))
 
 
 def update_turbine(db: Session, turbine_id: str, patch: dict) -> Turbine | None:

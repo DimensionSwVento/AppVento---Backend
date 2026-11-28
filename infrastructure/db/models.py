@@ -217,6 +217,10 @@ class CatalogVariable(Base):
     # "Cómo se calcula" la variable (método/fórmula, texto libre). Editable en admin
     # e ingestable por metadatos; el front lo prefiere sobre el texto template.
     metodo_calculo: Mapped[str] = mapped_column(String, default="")
+    # B10: período (rango temporal del dato) y cobertura (alcance espacial). Metadatos
+    # de ficha técnica; editables en admin e ingestables por metadatos (InfoVariables).
+    periodo: Mapped[str] = mapped_column(String, default="")
+    cobertura: Mapped[str] = mapped_column(String, default="")
 
 
 class Norma(Base):
@@ -235,6 +239,9 @@ class Norma(Base):
     # Código de variable a la que aplica (Regulación-Social/Técnica/Ambiental);
     # "" en normas generales (REG-…).
     variable_ref: Mapped[str] = mapped_column(String, default="", index=True)
+    # H20: categoría para agrupar las normas en el modal (p.ej. "Regulación-Incentivos"
+    # / "Regulación-Social"…). Se ingiere de la dimensión de la fila (InfoVariables).
+    categoria: Mapped[str] = mapped_column(String, default="")
 
 
 class Escenario(Base):
@@ -265,13 +272,16 @@ class Turbine(Base):
     id: Mapped[str] = mapped_column(String, primary_key=True)  # S | M | L
     label: Mapped[str] = mapped_column(String)
     detail: Mapped[str] = mapped_column(String, default="")
-    # Potencia por aerogenerador — RANGO REAL (Tabla 2 del cliente), en MW.
-    # `potencia_max_mw == 0` = sin tope superior (utility "1 MW o más").
-    potencia_min_mw: Mapped[float] = mapped_column(Float, default=0.0)
-    potencia_max_mw: Mapped[float] = mapped_column(Float, default=0.0)
-    # ⚠️ TEMPLATE: el cliente NO envió área/espaciamiento por turbina.
-    area_por_aero_km2: Mapped[float] = mapped_column(Float, default=0.0)
-    espaciamiento_m: Mapped[int] = mapped_column(Integer, default=0)
+    # Parámetros oficiales de D. Técnica (oct-2026).
+    potencia_kw: Mapped[float] = mapped_column(Float, default=0.0)   # potencia nominal (kW)
+    rotor_d_m: Mapped[float] = mapped_column(Float, default=0.0)     # diámetro de rotor (m)
+    hub_h_m: Mapped[float] = mapped_column(Float, default=0.0)       # altura de buje (m)
+    # Rango de capacidad de PROYECTO (MW) elegible; `elegib_max_mw == 0` = sin tope.
+    elegib_min_mw: Mapped[float] = mapped_column(Float, default=0.0)
+    elegib_max_mw: Mapped[float] = mapped_column(Float, default=0.0)
+    # Distribución grid: nº que caben por hex H3 res8 y tope duro por proyecto (0=∞).
+    turbinas_por_hex: Mapped[int] = mapped_column(Integer, default=0)
+    max_turbinas_proyecto: Mapped[int] = mapped_column(Integer, default=0)
 
 
 class DataSource(Base):
