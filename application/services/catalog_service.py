@@ -100,6 +100,8 @@ def _var_to_dict(v: CatalogVariable, dim_names: dict[str, str] | None = None) ->
         "iconKey": v.icon_key,
         "comentarios": v.comentarios,
         "metodoCalculo": v.metodo_calculo,
+        "periodo": v.periodo,
+        "cobertura": v.cobertura,
     }
 
 
@@ -136,6 +138,8 @@ _VAR_FIELDS = {
     "iconKey": "icon_key",
     "comentarios": "comentarios",
     "metodoCalculo": "metodo_calculo",
+    "periodo": "periodo",
+    "cobertura": "cobertura",
 }
 
 
@@ -166,6 +170,38 @@ def update_variable(db: Session, var_id: str, body: dict) -> dict | None:
     return _var_to_dict(v) if v else None
 
 
+def set_variable_icon(db: Session, var_id: str, content_type: str, data: bytes) -> str | None:
+    """Guarda la imagen de ícono (opción B: archivo en BD) y apunta la variable a ella
+    con `iconKey = img:/api/catalog/icons/{id}`. Devuelve el iconKey o None si no existe."""
+    if repo.get_variable(db, var_id) is None:
+        return None
+    repo.set_variable_icon(db, var_id, content_type, data)
+    icon_key = f"img:/api/catalog/icons/{var_id}"
+    repo.update_variable(db, var_id, {"icon_key": icon_key})
+    return icon_key
+
+
+def delete_variable(db: Session, var_id: str) -> dict:
+    """Elimina una variable del catálogo (INFORMATIVA o del MODELO). Devuelve
+    `{ok, code?, error?}`.
+
+    Nota: borrar una variable del MODELO la quita del catálogo (menú/mapa/informe),
+    pero NO borra su columna en la máster (`hexagon.variables`) ni los scores
+    precomputados (`global`/`criterios.parquet`): es un borrado a nivel catálogo. Si
+    luego se reingiere la máster, la variable puede volver a aparecer."""
+    v = repo.get_variable(db, var_id)
+    if v is None:
+        return {"ok": False, "code": 404, "error": "Variable no encontrada"}
+    master_id = v.master_id
+    repo.delete_variable(db, var_id)
+    # Metadata RELACIONADA: si estaba vinculada a una columna de la máster, limpia su
+    # registro de clase (parquet_column) y su rango (hexagon_meta) por base_code.
+    meta_removed = 0
+    if master_id and master_id.upper() not in ("NA", ""):
+        meta_removed = repo.delete_variable_metadata(db, _mid_base(master_id))
+    return {"ok": True, "meta_removed": meta_removed}
+
+
 def master_codes(db: Session) -> list[str]:
     """Códigos REALES presentes en `hexagon.variables` (para el combobox del admin:
     vincular cada variable a su columna real de la máster). Muestra sobre 2000 hex
@@ -191,7 +227,8 @@ def update_dataset(db: Session, var_id: str, version: str) -> dict | None:
 def _norma_to_dict(n: Norma) -> dict:
     return {"id": n.id, "nombre": n.nombre, "descripcion": n.descripcion,
             "estado": n.estado, "fuente": n.fuente, "url": n.url_fuente,
-            "condicion": n.condicion, "variableRef": n.variable_ref}
+            "condicion": n.condicion, "variableRef": n.variable_ref,
+            "categoria": n.categoria}
 
 
 def list_normas(db: Session) -> list[dict]:
@@ -199,7 +236,7 @@ def list_normas(db: Session) -> list[dict]:
 
 
 _NORMA_BODY = {"fuente": "fuente", "url": "url_fuente", "condicion": "condicion",
-               "variableRef": "variable_ref"}
+               "variableRef": "variable_ref", "categoria": "categoria"}
 
 
 def create_norma(db: Session, body: dict) -> dict:
@@ -277,20 +314,26 @@ def _turbine_to_dict(t) -> dict:
         "id": t.id,
         "label": t.label,
         "detail": t.detail,
-        "potenciaMinMW": t.potencia_min_mw,
-        "potenciaMaxMW": t.potencia_max_mw,
-        "areaPorAeroKm2": t.area_por_aero_km2,
-        "espaciamientoM": t.espaciamiento_m,
+        "potenciaKw": t.potencia_kw,
+        "rotorDm": t.rotor_d_m,
+        "hubHm": t.hub_h_m,
+        "elegibMinMw": t.elegib_min_mw,
+        "elegibMaxMw": t.elegib_max_mw,
+        "turbinasPorHex": t.turbinas_por_hex,
+        "maxTurbinasProyecto": t.max_turbinas_proyecto,
     }
 
 
 _TURBINE_FIELDS = {
     "label": "label",
     "detail": "detail",
-    "potenciaMinMW": "potencia_min_mw",
-    "potenciaMaxMW": "potencia_max_mw",
-    "areaPorAeroKm2": "area_por_aero_km2",
-    "espaciamientoM": "espaciamiento_m",
+    "potenciaKw": "potencia_kw",
+    "rotorDm": "rotor_d_m",
+    "hubHm": "hub_h_m",
+    "elegibMinMw": "elegib_min_mw",
+    "elegibMaxMw": "elegib_max_mw",
+    "turbinasPorHex": "turbinas_por_hex",
+    "maxTurbinasProyecto": "max_turbinas_proyecto",
 }
 
 

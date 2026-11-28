@@ -189,3 +189,41 @@ def bundle_finalize(
         db, body.get("root", ""), body.get("files"),
         body.get("emplazamiento", "onshore"),
     )
+
+
+@router.post("/start-background")
+def bundle_start_background(
+    body: dict = Body(...),
+    admin: CurrentUser = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Lanza la ingesta por chunks en SEGUNDO PLANO (subproceso con estado en BD):
+    la subida SIGUE aunque el admin cierre la web. GUARD de concurrencia: si ya hay
+    una ingesta en curso → 409 (la UI muestra el popup cerrable)."""
+    result = bundle_service.start_background(
+        db, body.get("root", ""), body.get("emplazamiento", "onshore"),
+        started_by=admin.email or admin.sub,
+    )
+    if "error" in result:
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=result["error"])
+    return result
+
+
+@router.get("/job")
+def bundle_job(
+    _admin: CurrentUser = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Estado del job de ingesta en 2º plano (progreso + resumen de variables) para
+    la barra 'actualización en curso' de TODOS los admins. `{job: null}` si no hay."""
+    return {"job": bundle_service.job_status(db)}
+
+
+@router.post("/cancel")
+def bundle_cancel(
+    admin: CurrentUser = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Cancela la ingesta en 2º plano EN CURSO: marca el job 'canceled' y detiene el
+    subproceso. Los lotes ya aplicados quedan; no corre finalize (ni versión ni MV)."""
+    return bundle_service.cancel_job(db, canceled_by=admin.email or admin.sub)

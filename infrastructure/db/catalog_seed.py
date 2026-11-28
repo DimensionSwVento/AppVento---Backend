@@ -19,7 +19,7 @@ from pathlib import Path
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from infrastructure.db.models import Escenario, ParquetColumn
+from infrastructure.db.models import Escenario, ParquetColumn, Turbine
 
 log = logging.getLogger("vento")
 
@@ -61,5 +61,22 @@ def seed_catalog(db: Session) -> None:
         )
         if rows:
             log.info("Seed: %s columnas de registro (parquet_column_seed.csv).", len(rows))
+
+    # Aerogeneradores S/M/L — parámetros oficiales de D. Técnica (oct-2026). Base del
+    # cálculo de nº de turbinas, elegibilidad por capacidad y área. Idempotente.
+    # (L = 2.66 MW; el correo decía "2.66 KW" pero con rotor de 103 m es MW.)
+    if db.scalar(select(Turbine.id).limit(1)) is None:
+        db.add_all([
+            Turbine(id="S", label="S", detail="Turbina pequeña · 29 kW · rotor 8 m · buje 19 m",
+                    potencia_kw=29, rotor_d_m=8, hub_h_m=19,
+                    elegib_min_mw=0, elegib_max_mw=1, turbinas_por_hex=100, max_turbinas_proyecto=30),
+            Turbine(id="M", label="M", detail="Turbina mediana · 582 kW · rotor 45 m · buje 55 m",
+                    potencia_kw=582, rotor_d_m=45, hub_h_m=55,
+                    elegib_min_mw=0.5, elegib_max_mw=25, turbinas_por_hex=8, max_turbinas_proyecto=0),
+            Turbine(id="L", label="L", detail="Turbina grande · 2.66 MW · rotor 103 m · buje 108 m",
+                    potencia_kw=2660, rotor_d_m=103, hub_h_m=108,
+                    elegib_min_mw=20, elegib_max_mw=0, turbinas_por_hex=2, max_turbinas_proyecto=0),
+        ])
+        log.info("Seed: 3 aerogeneradores S/M/L insertados (D. Técnica).")
 
     db.commit()

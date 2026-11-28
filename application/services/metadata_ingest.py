@@ -91,6 +91,10 @@ _INFOVARIABLES_PROFILE: list[tuple[tuple[str, ...], str, str]] = [
     # master_id. Palabras específicas primero, keyword corta ("id") al final.
     (("como se calcula", "metodo", "formula"), "metodo_calculo", "texto"),  # "cómo se calcula"
     (("unidad",), "unidad", "texto"),
+    # B10: período (rango temporal) y cobertura (alcance espacial). Van antes de "id"
+    # (match por substring). Si el InfoVariables trae estas columnas, se ingieren.
+    (("periodo", "período"), "periodo", "texto"),
+    (("cobertura",), "cobertura", "texto"),
     (("rango",), "rango", "texto"),
     (("polaridad",), "polaridad", "texto"),  # se parsea a int en apply()
     (("peso",), "peso", "texto"),            # se parsea a float en apply()
@@ -347,6 +351,9 @@ def apply(db: Session, path: str, perfil: str = "infovariables",
             # Regulación-Social/Técnica/Ambiental: la norma va ligada a una VARIABLE
             # (código SOC/AMB/…, no REG) → se guarda la referencia.
             nrm.variable_ref = "" if master_id.upper().startswith("REG") else master_id
+            # H20: categoría de agrupación = dimensión de la fila (Regulación-*).
+            if dim_name:
+                nrm.categoria = str(dim_name).strip()
             continue
 
         # Jerarquía (upsert por slug estable).
@@ -445,6 +452,11 @@ def apply(db: Session, path: str, perfil: str = "infovariables",
             var.en_mapa = _to_bool_si_no(val(row, "en_mapa"))
         if "tipo" in dest_header:
             tipo, no_calc = _menu_tipo(val(row, "tipo"))
+            # Las variables ECONÓMICAS (proyecciones macro, master_id ECO-* / dimensión
+            # macroeconómica) son SIEMPRE informativas (no puntúan), sin importar el
+            # texto → evita que la heurística "mcdm/modelo" las marque como del modelo.
+            if (var.master_id or "").upper().startswith("ECO") or var.dimension == "macroeconomica":
+                tipo, no_calc = "informativa", True
             var.tipo = tipo
             var.clase = "modelo" if tipo == "modelo" else "informativa"
             var.no_calculo = no_calc

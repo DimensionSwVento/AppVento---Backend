@@ -17,7 +17,9 @@ from datetime import datetime, timezone
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
-from infrastructure.db.models import ParquetColumn, DataSource, Hexagon, HexagonMeta
+from infrastructure.db.models import (
+    ParquetColumn, DataSource, Hexagon, HexagonMeta, CatalogVariable, IngestJob,
+)
 from infrastructure.data.variable_catalog import base_code
 
 # kind (clase) → DÓNDE aterriza en hexagon (para el preview del plan).
@@ -207,6 +209,70 @@ _KIND_TO_TARGET = {
     "global": "score_general", "excluyente": "tipo_celda",
 }
 
+# Clase de columna → etiqueta legible para el feedback por chunk de la ingesta.
+_KIND_LABEL = {
+    "variable_modelo": "Modelo (puntúa)",
+    "variable_informativa": "Informativa",
+    "alerta": "Alerta",
+    "bandera": "Bandera",
+    "criterio": "Criterio",
+    "subcriterio": "Subcriterio",
+    "global": "Score general",
+    "excluyente": "Excluyente",
+}
+
+
+def _mid_to_base(master_id: str) -> str:
+    """`master_id` del catálogo (AMB-012-A, SOC-001-SE) → base `DIM_NNN` (mismo
+    criterio que `base_code` de la columna del parquet) para casar columna↔catálogo."""
+    parts = master_id.replace("-", "_").split("_")
+    return f"{parts[0]}_{parts[1]}".upper() if len(parts) >= 2 else master_id.upper()
+
+
+def _describe_columns(db: Session, names: list[str]) -> list[dict]:
+    """Describe cada columna (≠ h3_index) para el feedback de ingesta: su CLASE
+    (modelo/informativa/alerta/excluyente/…), el DESTINO en `hexagon`, y —si es
+    variable de modelo/informativa— su label y si tiene METADATA (fuente/unidad/
+    descripción) o le falta. Así cada chunk informa QUÉ sube, de qué clase, y si hay
+    hueco de datos a completar en Admin→Metadatos."""
+    kind_of = _kind_of_fn(db)
+    cat_by_bc: dict[str, CatalogVariable] = {}
+    for v in db.scalars(select(CatalogVariable)):
+        if v.master_id and v.master_id.upper() not in ("NA", ""):
+            cat_by_bc.setdefault(_mid_to_base(v.master_id), v)
+        cat_by_bc.setdefault(v.id.upper(), v)  # fallback por id/slug
+    out: list[dict] = []
+    for name in names:
+        if name == "h3_index":
+            continue
+        k = kind_of(name)
+        entry: dict = {
+            "name": name,
+            "clase": k or "pendiente",
+            "clase_label": _KIND_LABEL.get(k or "", "Sin clasificar"),
+            "destino": _KIND_TO_TARGET.get(k or ""),
+        }
+        # El chequeo de metadata solo aplica a variables de modelo/informativa.
+        if k in ("variable_modelo", "variable_informativa"):
+            v = cat_by_bc.get(base_code(name).upper())
+            if v is None:
+                entry["label"] = None
+                entry["metadata"] = "falta"
+                entry["faltan"] = ["sin registro en catálogo"]
+            else:
+                entry["label"] = v.label
+                faltan: list[str] = []
+                if not (v.fuente or "").strip() or v.fuente.strip() == "Por definir":
+                    faltan.append("fuente")
+                if not (v.unidad or "").strip():
+                    faltan.append("unidad")
+                if not (v.descripcion or "").strip():
+                    faltan.append("descripción")
+                entry["metadata"] = "ok" if not faltan else "falta"
+                entry["faltan"] = faltan
+        out.append(entry)
+    return out
+
 
 def chunk_plan(db: Session, root: str, files: list[str] | None = None) -> dict:
     """Enumera los PAQUETES (un row-group de cada parquet) para ingerir por lotes
@@ -221,17 +287,28 @@ def chunk_plan(db: Session, root: str, files: list[str] | None = None) -> dict:
     if not paths:
         return {"error": "no se encontró ningún parquet en el bundle subido"}
     chunks: list[dict] = []
+    files_desc: list[dict] = []           # preview por archivo: qué variables/clases trae
     total_rows = 0
     idx = 0
     for p in paths:
         rel = os.path.relpath(p, root)
         pf = pq.ParquetFile(p)
+        # Clase/metadata por archivo (una vez; las columnas son iguales en todos sus
+        # row-groups) → la UI muestra antes de ingerir qué sube y qué falta.
+        desc = _describe_columns(db, list(pf.schema_arrow.names))
+        files_desc.append({"file": rel, "variables": desc})
         for rg in range(pf.num_row_groups):
             n = pf.metadata.row_group(rg).num_rows
             chunks.append({"index": idx, "file": rel, "row_group": rg, "rows": n})
             total_rows += n
             idx += 1
-    return {"root": root, "chunks": chunks, "total_chunks": len(chunks), "total_rows": total_rows}
+    # Resumen de HUECOS de metadata en todo el bundle (variables modelo/informativa
+    # a las que les falta fuente/unidad/descripción).
+    meta_faltante = sorted({
+        d["name"] for f in files_desc for d in f["variables"] if d.get("metadata") == "falta"
+    })
+    return {"root": root, "chunks": chunks, "total_chunks": len(chunks),
+            "total_rows": total_rows, "files": files_desc, "meta_faltante": meta_faltante}
 
 
 def _trim_memory() -> None:
@@ -368,7 +445,10 @@ def apply_chunk(db: Session, root: str, file: str, row_group: int,
     # Devuelve la memoria del lote al SO → el RSS del worker NO crece chunk a
     # chunk (evita el OOM que tumbaba el back para todos).
     _trim_memory()
-    return {"processed": n, "file": file, "row_group": row_group, "provided": sorted(provided)}
+    # `variables`: QUÉ variables (no solo las columnas destino) trae este lote, con su
+    # clase y si les falta metadata → feedback real por chunk en la UI.
+    return {"processed": n, "file": file, "row_group": row_group,
+            "provided": sorted(provided), "variables": _describe_columns(db, columns)}
 
 
 def finalize(db: Session, root: str, files: list[str] | None = None,
@@ -494,6 +574,7 @@ def _ingest_anchors(db: Session, root: str) -> int:
     except (OSError, ValueError):
         return 0
     n = 0
+    snapshot: dict[str, dict] = {}  # ancla oficial por variable → "restaurar ancla" en admin
     for name, rng in (data or {}).items():
         if not isinstance(rng, dict):
             continue
@@ -505,8 +586,14 @@ def _ingest_anchors(db: Session, root: str) -> int:
             db.add(HexagonMeta(variable=str(name), vmin=float(vmin), vmax=float(vmax)))
         else:
             m.vmin, m.vmax = float(vmin), float(vmax)
+        snapshot[str(name)] = {"vmin": float(vmin), "vmax": float(vmax)}
         n += 1
     db.commit()
+    # Guarda el snapshot oficial para que "Calibración → Restaurar ancla" pueda
+    # revertir una edición manual del intervalo a su valor oficial.
+    if snapshot:
+        from application.services import config_service  # noqa: PLC0415
+        config_service.set_config(db, "minmax_anchors_official", snapshot)
     return n
 
 
@@ -562,6 +649,157 @@ def apply_detached(db: Session, root: str, emplazamiento: str = "onshore") -> di
     log.close()  # el subproceso ya heredó su propia copia del fd
     return {"pid": proc.pid, "status": "updating", "log": log_path,
             "mem_cap_mb": cap_mb or None}
+
+
+# ── Ingesta en 2º PLANO con estado en BD (resiliente a cerrar la web) ──────────
+
+def _job_to_dict(job: IngestJob) -> dict:
+    """Serializa el job para la API (progreso + resumen de variables/metadata)."""
+    return {
+        "id": job.id,
+        "status": job.status,
+        "started_by": job.started_by,
+        "emplazamiento": job.emplazamiento,
+        "total_chunks": job.total_chunks,
+        "done_chunks": job.done_chunks,
+        "total_rows": job.total_rows,
+        "done_rows": job.done_rows,
+        "current_file": job.current_file,
+        "error": job.error,
+        "summary": job.summary or {},
+        "started_at": job.started_at.isoformat() if job.started_at else None,
+        "updated_at": job.updated_at.isoformat() if job.updated_at else None,
+        "finished_at": job.finished_at.isoformat() if job.finished_at else None,
+    }
+
+
+def active_job(db: Session) -> IngestJob | None:
+    """El job de ingesta EN CURSO (status='running'), o None. A lo sumo uno."""
+    return db.scalars(
+        select(IngestJob).where(IngestJob.status == "running")
+        .order_by(IngestJob.started_at.desc())
+    ).first()
+
+
+def job_status(db: Session) -> dict | None:
+    """Estado del job ACTIVO; si no hay, el ÚLTIMO terminado (para mostrar el
+    resultado final tras recargar). None si nunca hubo ingesta en 2º plano."""
+    job = active_job(db) or db.scalars(
+        select(IngestJob).order_by(IngestJob.started_at.desc())
+    ).first()
+    return _job_to_dict(job) if job else None
+
+
+def start_background(
+    db: Session, root: str, emplazamiento: str = "onshore", started_by: str = "",
+) -> dict:
+    """Lanza la ingesta por chunks en un SUBPROCESO con estado en BD. La subida
+    sigue aunque el admin cierre la web; todos los admins ven el progreso vía
+    `job_status`. GUARD de concurrencia: si ya hay una en curso, devuelve error
+    (el endpoint responde 409 → popup en la UI)."""
+    import os  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+
+    if not os.path.isdir(root):
+        return {"error": f"no es una carpeta: {root}"}
+    busy = active_job(db)
+    if busy is not None:
+        return {"error": f"Ya hay una actualización en curso (por {busy.started_by or 'otro admin'}). "
+                         f"Espera a que termine antes de subir otra máster.", "busy": True}
+    if _pendientes(db):
+        return {"error": "hay columnas pendientes de conciliación — resuélvelas antes de aplicar"}
+
+    # Plan (total de chunks/filas + resumen de variables/metadata) para la barra y el detalle.
+    plan = chunk_plan(db, root)
+    if "error" in plan:
+        return plan
+
+    job = IngestJob(
+        kind="bundle", status="running", root=root, emplazamiento=emplazamiento,
+        started_by=started_by, total_chunks=plan.get("total_chunks", 0),
+        total_rows=plan.get("total_rows", 0),
+        summary={"files": plan.get("files", []), "meta_faltante": plan.get("meta_faltante", [])},
+    )
+    db.add(job)
+    db.commit()
+
+    proj = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    log_path = os.path.join(root, "ingest-bg.log")
+    log = open(log_path, "ab")  # noqa: SIM115 — el subproceso hereda el fd
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "tools.ingest_bundle_background",
+         "--job-id", job.id, root, "--emplazamiento", emplazamiento],
+        cwd=proj, stdout=log, stderr=log,
+        start_new_session=True, close_fds=True,  # grupo propio → no muere con el worker
+    )
+    log.close()
+    job.pid = proc.pid
+    db.commit()
+    return _job_to_dict(job)
+
+
+def job_update_progress(
+    db: Session, job_id: str, done_chunks: int, done_rows: int, current_file: str,
+) -> None:
+    """El subproceso reporta avance por chunk (lo lee la barra de los admins)."""
+    job = db.get(IngestJob, job_id)
+    if job is None:
+        return
+    job.done_chunks = done_chunks
+    job.done_rows = done_rows
+    job.current_file = current_file
+    job.updated_at = datetime.now(timezone.utc)
+    db.commit()
+
+
+def job_finish(db: Session, job_id: str, status: str, error: str = "") -> None:
+    """Cierra el job (status='done'|'error') → libera el guard de concurrencia.
+    NO pisa un job ya 'canceled' (el cancelar es terminal; evita que el except del
+    subproceso lo vuelva 'error' tras la señal)."""
+    job = db.get(IngestJob, job_id)
+    if job is None or job.status == "canceled":
+        return
+    job.status = status
+    job.error = (error or "")[:500]
+    now = datetime.now(timezone.utc)
+    job.finished_at = now
+    job.updated_at = now
+    db.commit()
+
+
+def job_is_canceled(db: Session, job_id: str) -> bool:
+    """Lectura FRESCA del estado (el subproceso la consulta entre chunks para
+    detenerse de forma cooperativa si lo cancelaron)."""
+    db.expire_all()
+    return db.scalar(select(IngestJob.status).where(IngestJob.id == job_id)) == "canceled"
+
+
+def cancel_job(db: Session, canceled_by: str = "") -> dict:
+    """Cancela la ingesta EN CURSO: marca el job 'canceled' (terminal) y manda SIGTERM
+    al grupo de procesos del subproceso para detenerlo pronto. Los lotes ya aplicados
+    quedan (commit por chunk, idempotente); NO corre `finalize` (ni versión ni refresh
+    de MV). Devuelve `{canceled: bool}`."""
+    import os  # noqa: PLC0415
+    import signal  # noqa: PLC0415
+
+    job = active_job(db)
+    if job is None:
+        return {"canceled": False, "reason": "no hay ingesta en curso"}
+    now = datetime.now(timezone.utc)
+    job.status = "canceled"
+    job.error = f"cancelada por {canceled_by}" if canceled_by else "cancelada"
+    job.finished_at = now
+    job.updated_at = now
+    db.commit()
+    # Señal al grupo de procesos (start_new_session → pgid == pid). Puede haber
+    # terminado ya: se ignora el error.
+    if job.pid:
+        try:
+            os.killpg(job.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    return {"canceled": True, "id": job.id}
 
 
 def apply(db: Session, root: str, emplazamiento: str = "onshore",

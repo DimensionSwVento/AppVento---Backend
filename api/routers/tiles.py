@@ -7,7 +7,7 @@ from dataclasses import asdict
 
 from sqlalchemy.orm import Session
 
-from application.services import tile_service, catalog_service
+from application.services import tile_service, catalog_service, calibration_service
 from infrastructure import geocode as geocode_mod
 from domain.query_engine.source import HexagonSource
 from api.deps import get_hexagon_source
@@ -173,7 +173,17 @@ def get_variable_layer(
     if not code:
         raise HTTPException(status_code=400, detail="Falta 'code'")
     bbox = payload.get("bbox")
-    threshold = float(payload.get("threshold") or 0.0)
+    # Umbral: si el request no lo manda, usa el DEFAULT configurado en Calibración
+    # (lectura barata por PK, solo en este caso; el heatmap caliente manda el suyo).
+    thr_raw = payload.get("threshold")
+    if thr_raw is None:
+        db = getattr(source, "db", None)
+        threshold = (
+            float(calibration_service.get_calibration(db)["heatmap_threshold"])
+            if db is not None else 0.0
+        )
+    else:
+        threshold = float(thr_raw or 0.0)
     subtemplate = bool(payload.get("subtemplate") or False)
     # `res` (resolución del zoom): agrega al hexágono padre → respuesta pequeña y
     # memoria acotada (evita OOM con bbox grande). Sin `res` = res8 por celda.

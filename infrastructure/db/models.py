@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy import (
-    BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, TypeDecorator,
+    BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, LargeBinary, String,
+    TypeDecorator,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -216,6 +217,10 @@ class CatalogVariable(Base):
     # "Cómo se calcula" la variable (método/fórmula, texto libre). Editable en admin
     # e ingestable por metadatos; el front lo prefiere sobre el texto template.
     metodo_calculo: Mapped[str] = mapped_column(String, default="")
+    # B10: período (rango temporal del dato) y cobertura (alcance espacial). Metadatos
+    # de ficha técnica; editables en admin e ingestables por metadatos (InfoVariables).
+    periodo: Mapped[str] = mapped_column(String, default="")
+    cobertura: Mapped[str] = mapped_column(String, default="")
 
 
 class Norma(Base):
@@ -234,6 +239,9 @@ class Norma(Base):
     # Código de variable a la que aplica (Regulación-Social/Técnica/Ambiental);
     # "" en normas generales (REG-…).
     variable_ref: Mapped[str] = mapped_column(String, default="", index=True)
+    # H20: categoría para agrupar las normas en el modal (p.ej. "Regulación-Incentivos"
+    # / "Regulación-Social"…). Se ingiere de la dimensión de la fila (InfoVariables).
+    categoria: Mapped[str] = mapped_column(String, default="")
 
 
 class Escenario(Base):
@@ -264,13 +272,16 @@ class Turbine(Base):
     id: Mapped[str] = mapped_column(String, primary_key=True)  # S | M | L
     label: Mapped[str] = mapped_column(String)
     detail: Mapped[str] = mapped_column(String, default="")
-    # Potencia por aerogenerador — RANGO REAL (Tabla 2 del cliente), en MW.
-    # `potencia_max_mw == 0` = sin tope superior (utility "1 MW o más").
-    potencia_min_mw: Mapped[float] = mapped_column(Float, default=0.0)
-    potencia_max_mw: Mapped[float] = mapped_column(Float, default=0.0)
-    # ⚠️ TEMPLATE: el cliente NO envió área/espaciamiento por turbina.
-    area_por_aero_km2: Mapped[float] = mapped_column(Float, default=0.0)
-    espaciamiento_m: Mapped[int] = mapped_column(Integer, default=0)
+    # Parámetros oficiales de D. Técnica (oct-2026).
+    potencia_kw: Mapped[float] = mapped_column(Float, default=0.0)   # potencia nominal (kW)
+    rotor_d_m: Mapped[float] = mapped_column(Float, default=0.0)     # diámetro de rotor (m)
+    hub_h_m: Mapped[float] = mapped_column(Float, default=0.0)       # altura de buje (m)
+    # Rango de capacidad de PROYECTO (MW) elegible; `elegib_max_mw == 0` = sin tope.
+    elegib_min_mw: Mapped[float] = mapped_column(Float, default=0.0)
+    elegib_max_mw: Mapped[float] = mapped_column(Float, default=0.0)
+    # Distribución grid: nº que caben por hex H3 res8 y tope duro por proyecto (0=∞).
+    turbinas_por_hex: Mapped[int] = mapped_column(Integer, default=0)
+    max_turbinas_proyecto: Mapped[int] = mapped_column(Integer, default=0)
 
 
 class DataSource(Base):
@@ -444,3 +455,53 @@ class AppConfig(Base):
 
     key: Mapped[str] = mapped_column(String, primary_key=True)
     value: Mapped[dict] = mapped_column(JSONB, default=dict)
+
+
+class VariableIcon(Base):
+    """
+    Ícono en IMAGEN subido por el admin para una variable (opción B: el archivo vive
+    en la BD, no en disco ni en un host externo). Se sirve por `GET /catalog/icons/
+    {variable_id}`; `catalog_variable` apunta a él con `iconKey = "img:/api/catalog/
+    icons/{id}"`. Se borra en cascada al eliminar la variable.
+    """
+    __tablename__ = "variable_icon"
+
+    variable_id: Mapped[str] = mapped_column(
+        ForeignKey("catalog_variable.id", ondelete="CASCADE"), primary_key=True
+    )
+    content_type: Mapped[str] = mapped_column(String, default="image/png")
+    data: Mapped[bytes] = mapped_column(LargeBinary)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class IngestJob(Base):
+    """
+    Estado de una ingesta de máster en 2º PLANO (subproceso server-side). Permite
+    que la subida SIGA aunque el admin cierre la web del PC que la lanzó, y que
+    TODOS los admins vean el progreso (barra "actualización en curso") y reciban un
+    popup si intentan subir otra máster mientras hay una en curso. A lo sumo UNA
+    fila en `status='running'`; el subproceso actualiza el progreso por chunk.
+    """
+    __tablename__ = "ingest_job"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    kind: Mapped[str] = mapped_column(String, default="bundle")       # bundle|…
+    status: Mapped[str] = mapped_column(String, default="running")    # running|done|error
+    root: Mapped[str] = mapped_column(String, default="")             # carpeta del bundle
+    emplazamiento: Mapped[str] = mapped_column(String, default="onshore")
+    started_by: Mapped[str] = mapped_column(String, default="")       # usuario que lanzó
+    total_chunks: Mapped[int] = mapped_column(Integer, default=0)
+    done_chunks: Mapped[int] = mapped_column(Integer, default=0)
+    total_rows: Mapped[int] = mapped_column(Integer, default=0)
+    done_rows: Mapped[int] = mapped_column(Integer, default=0)
+    current_file: Mapped[str] = mapped_column(String, default="")
+    error: Mapped[str] = mapped_column(String, default="")
+    pid: Mapped[int] = mapped_column(Integer, default=0)
+    # Resumen (JSON): variables por archivo + huecos de metadata (de `chunk_plan`),
+    # para que la UI muestre QUÉ sube y qué falta sin orquestar los chunks.
+    summary: Mapped[dict] = mapped_column(JSONB, default=dict)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )

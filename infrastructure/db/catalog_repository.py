@@ -4,10 +4,32 @@ variables, normas y escenarios. Estilo igual que `repository.py` (bajo nivel).
 """
 from __future__ import annotations
 
-from sqlalchemy import select
+from datetime import datetime, timezone
+
+from sqlalchemy import select, delete
 from sqlalchemy.orm import Session
 
-from infrastructure.db.models import CatalogVariable, Escenario, Norma, Turbine
+from infrastructure.db.models import (
+    CatalogVariable, Escenario, Norma, Turbine, ParquetColumn, HexagonMeta, VariableIcon,
+)
+from infrastructure.data.variable_catalog import base_code
+
+
+# ── Íconos en imagen (subidos por admin) ─────────────────────────────────────
+
+def set_variable_icon(db: Session, variable_id: str, content_type: str, data: bytes) -> None:
+    icon = db.get(VariableIcon, variable_id)
+    if icon is None:
+        db.add(VariableIcon(variable_id=variable_id, content_type=content_type, data=data))
+    else:
+        icon.content_type = content_type
+        icon.data = data
+        icon.updated_at = datetime.now(timezone.utc)
+    db.commit()
+
+
+def get_variable_icon(db: Session, variable_id: str) -> VariableIcon | None:
+    return db.get(VariableIcon, variable_id)
 
 
 # ── Variables ────────────────────────────────────────────────────────────────
@@ -45,6 +67,35 @@ def update_variable(db: Session, var_id: str, patch: dict) -> CatalogVariable | 
     db.commit()
     db.refresh(var)
     return var
+
+
+def delete_variable(db: Session, var_id: str) -> bool:
+    var = db.get(CatalogVariable, var_id)
+    if var is None:
+        return False
+    db.delete(var)
+    db.commit()
+    return True
+
+
+def delete_variable_metadata(db: Session, base: str) -> int:
+    """Borra la METADATA RELACIONADA de una variable eliminada, por su `base_code`
+    (DIM_NNN): el registro de clase (`parquet_column`) y el rango (`hexagon_meta`).
+    No toca `hexagon.variables` (el dato por hex se regenera al re-ingerir)."""
+    bc = (base or "").strip().upper()
+    if not bc or bc == "NA":
+        return 0
+    n = 0
+    # parquet_column: por base_code (columna indexada).
+    res = db.execute(delete(ParquetColumn).where(ParquetColumn.base_code.in_([bc, bc.lower()])))
+    n += res.rowcount or 0
+    # hexagon_meta: su clave es el NOMBRE crudo (sin base_code) → filtrar en Python.
+    for m in list(db.scalars(select(HexagonMeta))):
+        if base_code(m.variable).upper() == bc:
+            db.delete(m)
+            n += 1
+    db.commit()
+    return n
 
 
 # ── Normas ───────────────────────────────────────────────────────────────────
@@ -120,7 +171,7 @@ def delete_escenario(db: Session, esc_id: str) -> bool:
 # ── Turbinas (aerogeneradores S/M/L) ─────────────────────────────────────────
 
 def list_turbines(db: Session) -> list[Turbine]:
-    return list(db.scalars(select(Turbine).order_by(Turbine.potencia_min_mw)))
+    return list(db.scalars(select(Turbine).order_by(Turbine.potencia_kw)))
 
 
 def update_turbine(db: Session, turbine_id: str, patch: dict) -> Turbine | None:
