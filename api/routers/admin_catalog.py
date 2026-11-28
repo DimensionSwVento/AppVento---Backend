@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from application.services import (
     catalog_service, config_service, metadata_ingest, economic_ingest,
+    calibration_service,
 )
 from infrastructure.auth.keycloak_guard import CurrentUser, require_admin, require_user
 from infrastructure.db.session import get_db
@@ -101,8 +102,8 @@ def delete_variable(
     _admin: CurrentUser = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> None:
-    """Elimina una variable INFORMATIVA. Las del MODELO no se eliminan (409): el
-    índice de idoneidad depende de ellas."""
+    """Elimina una variable del catálogo (informativa o del modelo). Borrar una del
+    modelo la quita del catálogo pero NO toca la máster ni los scores precomputados."""
     res = catalog_service.delete_variable(db, var_id)
     if not res.get("ok"):
         raise HTTPException(res.get("code", 400), detail=res.get("error", "No se pudo eliminar"))
@@ -450,3 +451,74 @@ def patch_config(
     db: Session = Depends(get_db),
 ) -> dict:
     return config_service.set_config(db, key, body)
+
+
+# ── Calibración: intervalos de normalización (hexagon_meta) + parámetros globales ─
+@router.get("/intervals")
+def list_intervals(
+    _user: CurrentUser = Depends(require_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    """Intervalos min–max por variable + contexto (dimensión, cómo se dibuja/usa)."""
+    return calibration_service.list_intervals(db)
+
+
+@router.patch("/intervals/{variable:path}")
+def patch_interval(
+    variable: str,
+    body: dict = Body(...),
+    _admin: CurrentUser = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Edición manual del intervalo (valida vmin < vmax)."""
+    res = calibration_service.update_interval(db, variable, body.get("vmin"), body.get("vmax"))
+    if not res.get("ok"):
+        raise HTTPException(res.get("code", 400), detail=res.get("error", "No se pudo actualizar"))
+    return res
+
+
+@router.post("/intervals/{variable:path}/recompute")
+def recompute_interval(
+    variable: str,
+    _admin: CurrentUser = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Fija el intervalo al rango REAL de los datos (min/max actuales)."""
+    res = calibration_service.recompute_interval(db, variable)
+    if not res.get("ok"):
+        raise HTTPException(res.get("code", 400), detail=res.get("error", "No se pudo recalcular"))
+    return res
+
+
+@router.post("/intervals/{variable:path}/restore-anchor")
+def restore_interval_anchor(
+    variable: str,
+    _admin: CurrentUser = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Restaura el ancla OFICIAL (snapshot de la última ingesta de minmax_anchors)."""
+    res = calibration_service.restore_anchor(db, variable)
+    if not res.get("ok"):
+        raise HTTPException(res.get("code", 404), detail=res.get("error", "No se pudo restaurar"))
+    return res
+
+
+@router.get("/calibration")
+def get_calibration(
+    _user: CurrentUser = Depends(require_user),  # lectura: el informe consume las bandas
+    db: Session = Depends(get_db),
+) -> dict:
+    """Parámetros globales: bandas de idoneidad (media/alta) y umbral del heatmap."""
+    return calibration_service.get_calibration(db)
+
+
+@router.patch("/calibration")
+def patch_calibration(
+    body: dict = Body(...),
+    _admin: CurrentUser = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict:
+    res = calibration_service.set_calibration(db, body)
+    if not res.get("ok"):
+        raise HTTPException(res.get("code", 400), detail=res.get("error", "Valores inválidos"))
+    return res

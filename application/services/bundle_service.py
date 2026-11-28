@@ -574,6 +574,7 @@ def _ingest_anchors(db: Session, root: str) -> int:
     except (OSError, ValueError):
         return 0
     n = 0
+    snapshot: dict[str, dict] = {}  # ancla oficial por variable → "restaurar ancla" en admin
     for name, rng in (data or {}).items():
         if not isinstance(rng, dict):
             continue
@@ -585,8 +586,14 @@ def _ingest_anchors(db: Session, root: str) -> int:
             db.add(HexagonMeta(variable=str(name), vmin=float(vmin), vmax=float(vmax)))
         else:
             m.vmin, m.vmax = float(vmin), float(vmax)
+        snapshot[str(name)] = {"vmin": float(vmin), "vmax": float(vmax)}
         n += 1
     db.commit()
+    # Guarda el snapshot oficial para que "Calibración → Restaurar ancla" pueda
+    # revertir una edición manual del intervalo a su valor oficial.
+    if snapshot:
+        from application.services import config_service  # noqa: PLC0415
+        config_service.set_config(db, "minmax_anchors_official", snapshot)
     return n
 
 
